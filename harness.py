@@ -348,39 +348,47 @@ async def solve(session: taskbridge.Session) -> str:
         )
 
       # Deterministic feasibility gate: assert every required deliverable is
-      # present and structurally valid before declaring the task done.
-      deliverables = verify.extract_deliverables(session.instruction)
-      report = await verify.run_gate(session, deliverables)
-      await session.log(
-          "verify: "
-          + ("PASS " if report.passed else "FAIL ")
-          + "; ".join(report.checked)
-      )
-
-      # Bounded fix loop: feed concrete, file-specific failures back to Pi and
-      # re-verify, while the task deadline still allows a useful round.
-      rounds = 0
-      while not report.passed and rounds < MAX_FIX_ROUNDS and _enough_time(session):
-        rounds += 1
-        fix_run = Run(session, model)
-        await session.log(
-            f"verify: fix round {rounds}/{MAX_FIX_ROUNDS} ("
-            f"{len(report.problems)} problem(s))"
-        )
-        await taskbridge.run_process(
-            argv,
-            session,
-            env=env,
-            cwd=str(work),
-            on_line=fix_run.on_line,
-            stdin=_fix_prompt(session.instruction, report.problems).encode(),
-            stop_before_sec=STOP_BEFORE_SEC,
-            log_prefix="pi:fix: ",
-        )
+      # present and structurally valid before declaring the task done. The gate
+      # is a no-harm layer: a task cancellation still aborts, but any other
+      # error disables the gate and returns the final message as-is rather than
+      # failing the task.
+      try:
+        deliverables = verify.extract_deliverables(session.instruction)
         report = await verify.run_gate(session, deliverables)
         await session.log(
             "verify: "
             + ("PASS " if report.passed else "FAIL ")
             + "; ".join(report.checked)
         )
+
+        # Bounded fix loop: feed concrete, file-specific failures back to Pi and
+        # re-verify, while the task deadline still allows a useful round.
+        rounds = 0
+        while not report.passed and rounds < MAX_FIX_ROUNDS and _enough_time(session):
+          rounds += 1
+          fix_run = Run(session, model)
+          await session.log(
+              f"verify: fix round {rounds}/{MAX_FIX_ROUNDS} ("
+              f"{len(report.problems)} problem(s))"
+          )
+          await taskbridge.run_process(
+              argv,
+              session,
+              env=env,
+              cwd=str(work),
+              on_line=fix_run.on_line,
+              stdin=_fix_prompt(session.instruction, report.problems).encode(),
+              stop_before_sec=STOP_BEFORE_SEC,
+              log_prefix="pi:fix: ",
+          )
+          report = await verify.run_gate(session, deliverables)
+          await session.log(
+              "verify: "
+              + ("PASS " if report.passed else "FAIL ")
+              + "; ".join(report.checked)
+          )
+      except taskbridge.Cancelled:
+        raise
+      except Exception as exc:  # pylint: disable=broad-except
+        await session.log(f"verify: gate disabled after error: {exc}")
   return session.final_message or "(pi stopped without a final message)"
