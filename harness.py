@@ -42,6 +42,7 @@ import tempfile
 from typing import Any
 
 import taskbridge
+import verify
 
 HERE = pathlib.Path(__file__).resolve().parent
 # npm ci, from package-lock.json
@@ -51,6 +52,10 @@ THINKING = "max"
 # stop pi this long before the deadline (less on short tasks) so its answer
 # arrives
 STOP_BEFORE_SEC = 90
+# deterministic verification gate: how many bounded fix rounds to allow, and
+# the minimum wall-clock time a fix round may be given before it is skipped
+MAX_FIX_ROUNDS = 2
+MIN_FIX_STEP_SEC = 120
 CATALOG_TIMEOUT_SEC = 30
 # Request features the Google Cloud route for Claude refuses. pi leaves them
 # out, and the Anthropic API works without them too.
@@ -223,6 +228,47 @@ class Run:
       await self.on_event(event)
 
 
+def _enough_time(session: taskbridge.Session) -> bool:
+  """Whether a bounded fix round can be given `MIN_FIX_STEP_SEC` of real time.
+
+  Args:
+    session: Active task session.
+
+  Returns:
+    `True` when a fix round may still be run, else `False` (skip the round).
+  """
+  left = session.time_left()
+  return left is None or left > STOP_BEFORE_SEC + MIN_FIX_STEP_SEC
+
+
+def _fix_prompt(instruction: str, problems: list[str]) -> str:
+  """Builds the stdin for a verification fix round.
+
+  A fix round is a fresh, stateless Pi run, so it receives the full instruction
+  (for context) plus the concrete verification failures. Pi re-reads whatever
+  partial work already exists on the task filesystem and repairs the
+  deliverables in place.
+
+  Args:
+    instruction: The original task instruction.
+    problems: The concrete gate failures to fix.
+
+  Returns:
+    The prompt string to feed to Pi on stdin.
+  """
+  return (
+      instruction
+      + "\n\n=== VERIFICATION FEEDBACK ===\n"
+      + verify.format_problems(problems)
+      + "\n=== END FEEDBACK ===\n"
+      "Your previous run left the deliverables in a state that failed a check on"
+      " disk. Re-read the files that already exist, fix every item listed"
+      " above, and write each deliverable to the exact path the instruction"
+      " requires. Then reply with a short summary of what you delivered and"
+      " where."
+  )
+
+
 async def solve(session: taskbridge.Session) -> str:
   """Runs Pi on a single task and returns the final response.
 
@@ -295,9 +341,46 @@ async def solve(session: taskbridge.Session) -> str:
           stop_before_sec=STOP_BEFORE_SEC,
           log_prefix="pi: ",
       )
-  if not run.replies:
-    raise RuntimeError(
-        f"pi exited with {done.code} before the model answered:"
-        f" {done.stderr[-2000:]}"
-    )
+      if not run.replies:
+        raise RuntimeError(
+            f"pi exited with {done.code} before the model answered:"
+            f" {done.stderr[-2000:]}"
+        )
+
+      # Deterministic feasibility gate: assert every required deliverable is
+      # present and structurally valid before declaring the task done.
+      deliverables = verify.extract_deliverables(session.instruction)
+      report = await verify.run_gate(session, deliverables)
+      await session.log(
+          "verify: "
+          + ("PASS " if report.passed else "FAIL ")
+          + "; ".join(report.checked)
+      )
+
+      # Bounded fix loop: feed concrete, file-specific failures back to Pi and
+      # re-verify, while the task deadline still allows a useful round.
+      rounds = 0
+      while not report.passed and rounds < MAX_FIX_ROUNDS and _enough_time(session):
+        rounds += 1
+        fix_run = Run(session, model)
+        await session.log(
+            f"verify: fix round {rounds}/{MAX_FIX_ROUNDS} ("
+            f"{len(report.problems)} problem(s))"
+        )
+        await taskbridge.run_process(
+            argv,
+            session,
+            env=env,
+            cwd=str(work),
+            on_line=fix_run.on_line,
+            stdin=_fix_prompt(session.instruction, report.problems).encode(),
+            stop_before_sec=STOP_BEFORE_SEC,
+            log_prefix="pi:fix: ",
+        )
+        report = await verify.run_gate(session, deliverables)
+        await session.log(
+            "verify: "
+            + ("PASS " if report.passed else "FAIL ")
+            + "; ".join(report.checked)
+        )
   return session.final_message or "(pi stopped without a final message)"
